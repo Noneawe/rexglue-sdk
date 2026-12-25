@@ -92,6 +92,10 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
 
   void CompletedSubmissionUpdated();
   void EndSubmission();
+#ifdef REXGLUE_ENABLE_PERF_COUNTERS
+  /** Logs and clears the resolve statistics gathered since the last call. */
+  void DumpResolveStats();
+#endif
 
   Path GetPath() const override { return path_; }
 
@@ -110,7 +114,14 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
                u32& written_length_out);
 
   bool Update(bool is_rasterization_done, xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
-              u32 normalized_color_mask, const Shader& vertex_shader) override;
+              u32 normalized_color_mask, const Shader& vertex_shader,
+              bool may_discard_pixels = true) override;
+  /** Does the draw as a clear if GetDrawClear allows it, otherwise returns false. */
+  bool ClearWithDraw(xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
+                     u32 normalized_color_mask, const Shader& vertex_shader,
+                     const Shader* pixel_shader, bool may_discard_pixels);
+  /** Records the last clear of ClearWithDraw, which waits for another one to merge with. */
+  void FlushPendingClear();
   RenderPassKey GetLastUpdateRenderPassKey() const { return last_update_render_pass_key_; }
   VkRenderPass GetLastUpdateRenderPass() const { return last_update_render_pass_; }
   const Framebuffer* GetLastUpdateFramebuffer() const { return last_update_framebuffer_; }
@@ -722,29 +733,28 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   };
 
   struct DirectResolvePushConstants {
-    draw_state::ResolveCopyShaderConstants resolve;
+    draw_state::ResolveCopyShaderConstants::DestRelative resolve;
     u32 source_base_tiles;
     u32 source_pitch_tiles;
-    u32 dispatch_first_tile;
+    u32 texture_size[2];
+    u32 texture_format;
+    /** EDRAM tiles the source owns, the other ones are skipped. */
+    u32 source_first_tile;
+    u32 source_end_tile;
+    /** Guest pixels to swap the tile halves by if only the source or only the copy is depth. */
+    u32 source_half_swap;
+    /** First row of the texture to write, in host pixels. */
+    u32 texture_offset_y;
   };
 
-  struct DirectResolvePipelineKey {
-    DumpPipelineKey dump_pipeline_key;
-    draw_state::ResolveCopyShaderIndex copy_shader;
-    bool draw_resolution_scaled;
-    u64 GetPacked() const {
-      return static_cast<u64>(dump_pipeline_key.key) |
-             (static_cast<u64>(static_cast<size_t>(copy_shader)) << 32) |
-             (static_cast<u64>(draw_resolution_scaled ? 1 : 0) << 40);
-    }
-    struct Hasher {
-      size_t operator()(const DirectResolvePipelineKey& key) const {
-        return std::hash<u64>{}(key.GetPacked());
-      }
-    };
-    bool operator==(const DirectResolvePipelineKey& other_key) const {
-      return GetPacked() == other_key.GetPacked();
-    }
+  /** What Resolve needs to copy straight from a host render target owning a part of the area. */
+  struct DirectResolve {
+    VkPipeline pipeline;
+    VkPipelineLayout pipeline_layout;
+    VkDescriptorSet descriptor_set_source;
+    /** Texture written along with the memory, or VK_NULL_HANDLE. */
+    VkDescriptorSet descriptor_set_texture;
+    DirectResolvePushConstants push_constants;
   };
 
   /**
@@ -778,12 +788,15 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
    *
    * @param render_target_count Length of the render_targets and render_target_transfers arrays.
    * @param render_targets Render target pointers, each of which may be null.
+   * @param transfer_cutouts Area to leave out of the transfers for each render target, used instead
+   *     of resolve_clear_rectangle.
    */
   void PerformTransfersAndResolveClears(
       u32 render_target_count, RenderTarget* const* render_targets,
       const std::vector<Transfer>* render_target_transfers,
       const u64* render_target_resolve_clear_values = nullptr,
-      const Transfer::Rectangle* resolve_clear_rectangle = nullptr);
+      const Transfer::Rectangle* resolve_clear_rectangle = nullptr,
+      const Transfer::Rectangle* transfer_cutouts = nullptr, bool resolve_clear_depth = true);
 
   /**
    * Returns the compute pipeline copying a host render target to the EDRAM buffer, or
@@ -792,10 +805,26 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
    * @param key Selects the sample count, format and depth flag of the dumped render target.
    */
   VkPipeline GetDumpPipeline(DumpPipelineKey key);
-  VkPipeline GetDirectResolvePipeline(DirectResolvePipelineKey key);
-  bool TryDirectResolve(const draw_state::ResolveRequest& resolve_info,
-                        draw_state::ResolveCopyShaderIndex copy_shader,
-                        bool draw_resolution_scaled);
+  /**
+   * Returns the compute pipeline copying a host render target straight to the scaled resolve
+   * destination, or VK_NULL_HANDLE if the format is not supported or creation failed.
+   *
+   * @param key Selects the sample count, format and depth flag of the source render target.
+   * @param average_samples Whether the 4 samples of the source are averaged.
+   * @param write_texture Whether the texture of DirectResolve is written too.
+   */
+  VkPipeline GetDirectResolvePipeline(DumpPipelineKey key, bool average_samples,
+                                      bool write_texture);
+  /**
+   * Makes the source render targets readable and sets up direct_resolves_, the copies skipping the
+   * EDRAM buffer.
+   *
+   * @return False if the resolve must go through DumpRenderTargets.
+   */
+  bool PrepareDirectResolve(const draw_state::ResolveRequest& resolve_info,
+                            draw_state::ResolveCopyShaderIndex copy_shader,
+                            const draw_state::ResolveCopyShaderConstants& copy_shader_constants,
+                            VulkanTextureCache& texture_cache);
 
   /**
    * Writes the host render target contents inside the dump rectangles to edram_buffer_.
@@ -856,8 +885,12 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   std::unordered_map<DumpPipelineKey, VkPipeline, DumpPipelineKey::Hasher> dump_pipelines_;
   VkPipelineLayout direct_resolve_pipeline_layout_color_ = VK_NULL_HANDLE;
   VkPipelineLayout direct_resolve_pipeline_layout_depth_ = VK_NULL_HANDLE;
-  std::unordered_map<DirectResolvePipelineKey, VkPipeline, DirectResolvePipelineKey::Hasher>
-      direct_resolve_pipelines_;
+  /**
+   * VK_NULL_HANDLE if not supported or failed to create. Indexed with whether the samples are
+   * averaged, then with whether a texture is written too.
+   */
+  std::unordered_map<DumpPipelineKey, VkPipeline, DumpPipelineKey::Hasher>
+      direct_resolve_pipelines_[2][2];
 
   /** Temporary storage for Resolve. */
   std::vector<Transfer> clear_transfers_[2];
@@ -867,11 +900,15 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
 
   /** Temporary storage for DumpRenderTargets. */
   std::vector<ResolveCopyDumpRectangle> dump_rectangles_;
+  std::vector<DirectResolve> direct_resolves_;
+  /** Render targets own the area already, but the transfers and the clear are not recorded. */
+  DrawClear pending_clear_;
   std::vector<DumpInvocation> dump_invocations_;
-  std::vector<ResolveCopyDispatch> direct_resolve_dispatches_;
-  u64 direct_resolve_attempt_count_ = 0;
-  u64 direct_resolve_success_count_ = 0;
   u64 direct_resolve_fallback_count_ = 0;
+#ifdef REXGLUE_ENABLE_PERF_COUNTERS
+  /** Resolve statistics, by width, height, copy shader and flags, for the per pass GPU profile. */
+  std::unordered_map<u64, u64> resolve_stats_;
+#endif
 
   VkRenderPass fsi_render_pass_ = VK_NULL_HANDLE;
   Framebuffer fsi_framebuffer_;

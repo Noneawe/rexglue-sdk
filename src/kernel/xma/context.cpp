@@ -125,7 +125,8 @@ bool XMAContext::Work() {
     Decode(&data);
     wrote_any |= (Consume(&output_rb, &data) > 0);
 
-    if ((!data.IsAnyInputBufferValid() && current_frame_remaining_subframes_ == 0) ||
+    if ((!data.IsAnyInputBufferValid() && current_frame_remaining_subframes_ == 0 &&
+         !carry_valid_) ||
         data.error_status == 4) {
       break;
     }
@@ -511,11 +512,24 @@ bool XMAContext::DecodePacket(AVCodecContext* av_context, const AVPacket* av_pac
 void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
   REX_PROFILE_SCOPE("apu");
 
-  if (!data->IsAnyInputBufferValid()) {
+  if (current_frame_remaining_subframes_ > 0) {
     return;
   }
 
-  if (current_frame_remaining_subframes_ > 0) {
+  if (!data->IsAnyInputBufferValid()) {
+    // Input ran out: emit the carried tail of the last frame, padded with silence. Titles such as
+    // TW07 wait for every sample of a one-shot sound and hang if the tail is held back.
+    if (carry_valid_) {
+      const size_t pad_bytes = kDecoderStartPadding * kBytesPerSample << data->is_stereo;
+      const size_t carry_bytes = (kBytesPerFrameChannel << data->is_stereo) - pad_bytes;
+      std::memcpy(raw_frame_.data(), carry_frame_.data(), carry_bytes);
+      std::memset(raw_frame_.data() + carry_bytes, 0, pad_bytes);
+      current_frame_remaining_subframes_ = 4 << data->is_stereo;
+      loop_frame_output_limit_ = pending_output_limit_;
+      current_frame_remaining_subframes_ -=
+          std::min(pending_start_skip_, current_frame_remaining_subframes_);
+      carry_valid_ = false;
+    }
     return;
   }
 

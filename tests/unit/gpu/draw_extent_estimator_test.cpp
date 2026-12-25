@@ -15,6 +15,7 @@
 #include <catch2/reporters/catch_reporter_event_listener.hpp>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <memory>
@@ -180,6 +181,33 @@ class ExtentDraw {
   }
 
   void SetAutoIndices(u32 count) { SetInitiator(xenos::SourceSelect::kAutoIndex, count); }
+
+  /** Draws a clipped triangle with a 1280x720 viewport, and returns the rectangle it covers. */
+  const std::optional<rex::gpu::DrawExtentEstimator::Rectangle>& DrawTriangle(
+      const std::array<f32, 12>& positions, bool user_clip_plane = false) {
+    SetVertexYs({0.0f, 0.0f, 0.0f});
+    std::ranges::copy(positions, rex::test::GetTestMemory().TranslatePhysical<f32*>(kVertexBase));
+    SetAutoIndices(3);
+    xenos::reg::PA_CL_VTE_CNTL vte{};
+    vte.vport_x_scale_ena = vte.vport_x_offset_ena = 1;
+    vte.vport_y_scale_ena = vte.vport_y_offset_ena = 1;
+    Set(vte);
+    xenos::reg::PA_CL_CLIP_CNTL clip{};
+    clip.ucp_ena = user_clip_plane;
+    Set(clip);
+    xenos::reg::PA_SU_VTX_CNTL vtx{};
+    vtx.pix_center = xenos::PixelCenter::kOGLHalf;
+    Set(vtx);
+    const auto set_float = [&](xenos::Register reg, f32 value) {
+      (*registers_)[reg] = std::bit_cast<u32>(value);
+    };
+    set_float(xenos::Register::PA_CL_VPORT_XSCALE, 640.0f);
+    set_float(xenos::Register::PA_CL_VPORT_XOFFSET, 640.0f);
+    set_float(xenos::Register::PA_CL_VPORT_YSCALE, -360.0f);
+    set_float(xenos::Register::PA_CL_VPORT_YOFFSET, 360.0f);
+    estimator_.EstimateMaxY(true, shader_);
+    return estimator_.GetLastRectangle();
+  }
 
   u32 Estimate() { return estimator_.EstimateVertexMaxY(shader_); }
 
@@ -352,6 +380,46 @@ REX_TEST_CASE("The CPU vertex shader runs once per distinct clamped index", "[gp
 
   draw.SetIndexBounds(5, 0xFFFFFF);
   CHECK(draw.CountExecutions(Iota(10)) == 5);
+}
+
+REX_TEST_CASE("A triangle covering the viewport is found as a rectangle", "[gpu]") {
+  ExtentDraw draw(PositionUcode());
+  // Clip space position of each vertex.
+  constexpr std::array<f32, 12> kCovering{-1.0f, 1.0f, 0.0f,  1.0f, 3.0f, 1.0f,
+                                          0.0f,  1.0f, -1.0f, -3.0f, 0.0f, 1.0f};
+  const auto is_found_with = [&](size_t component, f32 value) {
+    std::array<f32, 12> positions = kCovering;
+    positions[component] = value;
+    return draw.DrawTriangle(positions).has_value();
+  };
+  const auto& rectangle = draw.DrawTriangle(kCovering);
+  REQUIRE(rectangle.has_value());
+  CHECK(rectangle->left == 0.0f);
+  CHECK(rectangle->top == 0.0f);
+  CHECK(rectangle->right == 1280.0f);
+  CHECK(rectangle->bottom == 720.0f);
+  CHECK(rectangle->is_depth_zero);
+  CHECK_FALSE(rectangle->is_flat);
+
+  // The other winding.
+  CHECK(draw.DrawTriangle({-1.0f, 1.0f, 0.0f, 1.0f, -1.0f, -3.0f, 0.0f, 1.0f, 3.0f, 1.0f, 0.0f,
+                           1.0f})
+            .has_value());
+  // The hypotenuse cuts the corner off.
+  CHECK_FALSE(is_found_with(4, 2.9f));
+  CHECK_FALSE(is_found_with(9, -2.9f));
+  // An edge inside the viewport.
+  CHECK_FALSE(is_found_with(1, 0.9f));
+  // Clipped by the near or the far plane.
+  CHECK_FALSE(is_found_with(2, -0.1f));
+  CHECK_FALSE(is_found_with(6, 1.1f));
+  // Perspective.
+  CHECK_FALSE(is_found_with(3, 2.0f));
+  // No area.
+  CHECK_FALSE(draw.DrawTriangle({-1.0f, 1.0f, 0.0f, 1.0f, -1.0f, 1.0f, 0.0f, 1.0f, -1.0f, 1.0f,
+                                 0.0f, 1.0f})
+                  .has_value());
+  CHECK_FALSE(draw.DrawTriangle(kCovering, true).has_value());
 }
 
 REX_TEST_CASE("CPU vertex shader extent estimate", "[gpu][benchmark]") {

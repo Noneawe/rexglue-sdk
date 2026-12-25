@@ -175,7 +175,21 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
    */
   virtual bool UploadRanges(const std::vector<std::pair<u32, u32>>& upload_page_ranges) = 0;
 
+  /**
+   * Forgets the pages used so far, and starts tracking them on the first call. Implementations call
+   * it when a new submission begins.
+   */
+  void ResetUsedPages() { used_pages_.assign(num_system_page_flags_, 0); }
+  /**
+   * Returns whether the GPU may access a page of the range since ResetUsedPages. The ranges being
+   * uploaded by UploadRanges do not count yet. Always true when not tracked.
+   */
+  bool IsAnyPageUsed(u32 page_first, u32 page_count) const;
+
  private:
+  /** Runs on the GPU thread only. */
+  void MarkPagesUsed(u32 start, u32 length);
+
   IPhysicalMemory& physical_memory_;
   IPhysicalWriteWatch& write_watch_;
 
@@ -217,6 +231,8 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
   std::vector<std::pair<u32, u32>> upload_ranges_;
   /** Ranges merged by RequestRanges, used only on the GPU thread. */
   std::vector<std::pair<u32, u32>> merged_ranges_;
+  /** One bit per page, empty when not tracked, used only on the GPU thread. */
+  std::vector<u64> used_pages_;
 
   // Members below are guarded by the memory watch lock.
 

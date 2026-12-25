@@ -188,6 +188,42 @@ void VulkanSharedMemory::EndSubmission() {
   upload_buffer_pool_->FlushWrites();
 }
 
+void VulkanSharedMemory::RecordEarlyUploads(VkCommandBuffer command_buffer) {
+  ResetUsedPages();
+  if (early_uploads_.empty()) {
+    return;
+  }
+  const gpu::vulkan::VulkanDevice::Functions& dfn =
+      command_processor_.GetVulkanDevice()->GetFunctions();
+  // Between any use in the previous submissions and in this one.
+  VkBufferMemoryBarrier barrier = {};
+  barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+  barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+  barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barrier.buffer = buffer_;
+  barrier.size = VK_WHOLE_SIZE;
+  dfn.vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &barrier, 0, nullptr);
+  for (auto it = early_uploads_.begin(); it != early_uploads_.end();) {
+    const VkBuffer source = it->first;
+    upload_regions_.clear();
+    for (; it != early_uploads_.end() && it->first == source; ++it) {
+      upload_regions_.push_back(it->second);
+    }
+    dfn.vkCmdCopyBuffer(command_buffer, source, buffer_, static_cast<u32>(upload_regions_.size()),
+                        upload_regions_.data());
+  }
+  upload_regions_.clear();
+  early_uploads_.clear();
+  barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+  dfn.vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 1, &barrier, 0,
+                           nullptr);
+}
+
 void VulkanSharedMemory::Use(Usage usage, std::pair<u32, u32> written_range) {
   written_range.first = std::min(written_range.first, kBufferSize);
   written_range.second = std::min(written_range.second, kBufferSize - written_range.first);
@@ -259,13 +295,22 @@ bool VulkanSharedMemory::UploadRanges(const std::vector<std::pair<u32, u32>>& up
   if (upload_page_ranges.empty()) {
     return true;
   }
-  // The ranges are sorted, so front and back bound the barrier.
-  Use(Usage::kTransferDestination,
-      std::make_pair(upload_page_ranges.front().first << GetPageSizeLog2(),
-                     (upload_page_ranges.back().first + upload_page_ranges.back().second -
-                      upload_page_ranges.front().first)
-                         << GetPageSizeLog2()));
-  command_processor_.SubmitBarriers(true);
+  // Copying in the middle of the submission ends the render pass and waits for the draws before it,
+  // so that is only done if the draws may need the old contents of the pages.
+  const bool allow_early = command_processor_.GetXenosSettings().early_memory_uploads.Get();
+  const auto is_early = [&](const std::pair<u32, u32>& range) {
+    return allow_early && !IsAnyPageUsed(range.first, range.second);
+  };
+  const auto first_late = std::ranges::find_if_not(upload_page_ranges, is_early);
+  if (first_late != upload_page_ranges.end()) {
+    // The ranges are sorted, so the first one and back bound the barrier.
+    Use(Usage::kTransferDestination,
+        std::make_pair(
+            first_late->first << GetPageSizeLog2(),
+            (upload_page_ranges.back().first + upload_page_ranges.back().second - first_late->first)
+                << GetPageSizeLog2()));
+    command_processor_.SubmitBarriers(true);
+  }
   DeferredCommandBuffer& command_buffer = command_processor_.GetDeferredCommandBuffer();
   u64 submission_current = command_processor_.GetCurrentSubmission();
   bool successful = true;
@@ -274,6 +319,7 @@ bool VulkanSharedMemory::UploadRanges(const std::vector<std::pair<u32, u32>>& up
   for (auto upload_range : upload_page_ranges) {
     u32 upload_range_start = upload_range.first;
     u32 upload_range_length = upload_range.second;
+    const bool early = is_early(upload_range);
     while (upload_range_length) {
       VkBuffer upload_buffer;
       VkDeviceSize upload_buffer_offset, upload_buffer_size;
@@ -296,6 +342,16 @@ bool VulkanSharedMemory::UploadRanges(const std::vector<std::pair<u32, u32>>& up
         break;
       }
       std::memcpy(upload_buffer_mapping, upload_source, upload_buffer_size);
+      const u32 upload_buffer_pages = static_cast<u32>(upload_buffer_size >> GetPageSizeLog2());
+      const VkBufferCopy upload_region = {
+          upload_buffer_offset, static_cast<VkDeviceSize>(upload_range_start) << GetPageSizeLog2(),
+          upload_buffer_size};
+      upload_range_start += upload_buffer_pages;
+      upload_range_length -= upload_buffer_pages;
+      if (early) {
+        early_uploads_.emplace_back(upload_buffer, upload_region);
+        continue;
+      }
       if (upload_buffer_previous != upload_buffer && !upload_regions_.empty()) {
         REX_ASSERT(upload_buffer_previous != VK_NULL_HANDLE);
         command_buffer.CmdVkCopyBuffer(upload_buffer_previous, buffer_,
@@ -304,13 +360,7 @@ bool VulkanSharedMemory::UploadRanges(const std::vector<std::pair<u32, u32>>& up
         upload_regions_.clear();
       }
       upload_buffer_previous = upload_buffer;
-      VkBufferCopy& upload_region = upload_regions_.emplace_back();
-      upload_region.srcOffset = upload_buffer_offset;
-      upload_region.dstOffset = static_cast<VkDeviceSize>(upload_range_start) << GetPageSizeLog2();
-      upload_region.size = upload_buffer_size;
-      u32 upload_buffer_pages = static_cast<u32>(upload_buffer_size >> GetPageSizeLog2());
-      upload_range_start += upload_buffer_pages;
-      upload_range_length -= upload_buffer_pages;
+      upload_regions_.push_back(upload_region);
     }
     if (!successful) {
       break;

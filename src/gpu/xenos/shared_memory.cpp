@@ -275,6 +275,37 @@ void SharedMemory::RangeWrittenByGPU(u32 start, u32 length) {
   FireWatches(page_first, page_last, true);
 
   MarkRangeValid(start, length, true);
+  MarkPagesUsed(start, length);
+}
+
+bool SharedMemory::IsAnyPageUsed(u32 page_first, u32 page_count) const {
+  if (used_pages_.empty()) {
+    return true;
+  }
+  for (u32 page = page_first; page < page_first + page_count; ++page) {
+    if (used_pages_[page >> 6] & (u64{1} << (page & 63))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void SharedMemory::MarkPagesUsed(u32 start, u32 length) {
+  if (used_pages_.empty() || !length) {
+    return;
+  }
+  const u32 page_first = start >> page_size_log2_;
+  const u32 page_last = (start + length - 1) >> page_size_log2_;
+  for (u32 i = page_first >> 6; i <= page_last >> 6; ++i) {
+    u64 bits = UINT64_MAX;
+    if (i == page_first >> 6) {
+      bits &= UINT64_MAX << (page_first & 63);
+    }
+    if (i == page_last >> 6) {
+      bits &= UINT64_MAX >> (63 - (page_last & 63));
+    }
+    used_pages_[i] |= bits;
+  }
 }
 
 bool SharedMemory::IsRangeValid(const ScopeGuard&, u32 start, u32 length) const {
@@ -425,7 +456,13 @@ bool SharedMemory::RequestRanges(const std::pair<u32, u32>* ranges, size_t count
       all_valid = AreAllPagesValidUnlocked(start, length);
     }
   }
+  const auto mark_used = [&] {
+    for (size_t i = 0; i < count; ++i) {
+      MarkPagesUsed(ranges[i].first, ranges[i].second);
+    }
+  };
   if (all_valid) {
+    mark_used();
     return true;
   }
 
@@ -458,7 +495,9 @@ bool SharedMemory::RequestRanges(const std::pair<u32, u32>* ranges, size_t count
   }
   merged_ranges_.resize(merged_write + 1);
 
-  return UploadMergedRanges(merged_ranges_.data(), merged_ranges_.size(), count);
+  const bool uploaded = UploadMergedRanges(merged_ranges_.data(), merged_ranges_.size(), count);
+  mark_used();
+  return uploaded;
 }
 
 bool SharedMemory::UploadMergedRanges(const std::pair<u32, u32>* merged, size_t merged_count,
@@ -558,11 +597,11 @@ bool SharedMemory::RequestRange(u32 start, u32 length) {
   if (!AllocateHostGPUMemory(start, length)) {
     return false;
   }
-  if (AreAllPagesValidUnlocked(start, length)) {
-    return true;
-  }
   const std::pair<u32, u32> range(start, length);
-  return UploadMergedRanges(&range, 1, 1);
+  const bool uploaded =
+      AreAllPagesValidUnlocked(start, length) || UploadMergedRanges(&range, 1, 1);
+  MarkPagesUsed(start, length);
+  return uploaded;
 }
 
 PhysicalRange SharedMemory::OnPhysicalWrite(PhysicalRange range, bool exact_range) {

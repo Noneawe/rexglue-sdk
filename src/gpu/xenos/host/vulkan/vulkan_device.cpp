@@ -188,6 +188,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   bool ext_1_3_EXT_shader_demote_to_helper_invocation = false;
   bool ext_1_3_KHR_dynamic_rendering = false;
   bool ext_EXT_non_seamless_cube_map = false;
+  bool ext_KHR_fragment_shading_rate = false;
   if (with_gpu_emulation) {
     REX_VK_LOCAL_PROMOTED_EXTENSION(KHR_sampler_mirror_clamp_to_edge, 1, 2)
     // Required by VK_KHR_sampler_ycbcr_conversion.
@@ -202,6 +203,10 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       REX_VK_LOCAL_PROMOTED_EXTENSION(KHR_dynamic_rendering, 1, 3)
       REX_VK_LOCAL_PROMOTED_EXTENSION(EXT_shader_demote_to_helper_invocation, 1, 3)
       REX_VK_LOCAL_EXTENSION(EXT_non_seamless_cube_map)
+      // Requires VK_KHR_create_renderpass2, promoted to 1.2.
+      if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 2, 0)) {
+        REX_VK_LOCAL_EXTENSION(KHR_fragment_shading_rate)
+      }
       // Required for nonblack YCbCr border color parity with D3D12.
       REX_VK_STRUCT_EXTENSION(EXT_custom_border_color)
       // Required for true null descriptors in bindless texture bindings.
@@ -302,6 +307,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   VulkanFeatures<VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT,
                  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT>
       features_ext_non_seamless_cube_map;
+  VulkanFeatures<VkPhysicalDeviceFragmentShadingRateFeaturesKHR,
+                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR>
+      features_khr_fragment_shading_rate;
   VulkanFeatures<VkPhysicalDeviceCustomBorderColorFeaturesEXT,
                  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT>
       features_ext_custom_border_color;
@@ -343,6 +351,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     }
     if (ext_EXT_non_seamless_cube_map) {
       features_ext_non_seamless_cube_map.Link(supported_features_2, device_create_info);
+    }
+    if (ext_KHR_fragment_shading_rate) {
+      features_khr_fragment_shading_rate.Link(supported_features_2, device_create_info);
     }
     if (device->extensions_.ext_EXT_custom_border_color) {
       features_ext_custom_border_color.Link(supported_features_2, device_create_info);
@@ -642,6 +653,12 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
         REX_VK_FEATURE_2(features_1_3_ext_shader_demote_to_helper_invocation,
                          shaderDemoteToHelperInvocation);
       }
+    }
+  }
+
+  if (ext_KHR_fragment_shading_rate) {
+    if (with_gpu_emulation) {
+      REX_VK_FEATURE_2(features_khr_fragment_shading_rate, pipelineFragmentShadingRate);
     }
   }
 

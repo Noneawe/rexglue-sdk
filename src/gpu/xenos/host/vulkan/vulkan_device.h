@@ -166,6 +166,10 @@ class VulkanDevice : public rex::NonCopyable {
 
     bool dynamicRendering = false;
 
+    // VK_KHR_fragment_shading_rate (#227)
+
+    bool pipelineFragmentShadingRate = false;
+
     // VK_EXT_non_seamless_cube_map (#423)
 
     bool nonSeamlessCubeMap = false;

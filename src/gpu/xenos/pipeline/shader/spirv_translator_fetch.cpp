@@ -1393,10 +1393,19 @@ void SPIRVShaderTranslator::ProcessTextureFetchInstruction(
           }
         }
 
+        // Biasing the LOD of the coarse derivatives by the exponent of the gradient scale is the
+        // same, and faster on hardware where sampling with gradients is slow.
+        const bool use_implicit_lod = features_.implicit_texture_lod && use_computed_lod &&
+                                      !instr.attributes.use_register_gradients;
+        const bool use_gradients = use_computed_lod && !use_implicit_lod;
         spv::ImageOperandsMask image_operands_mask =
-            use_computed_lod ? spv::ImageOperandsGradMask : spv::ImageOperandsLodMask;
+            use_gradients
+                ? spv::ImageOperandsGradMask
+                : (use_implicit_lod ? spv::ImageOperandsBiasMask : spv::ImageOperandsLodMask);
         spv::Id sample_result_unsigned, sample_result_signed;
-        if (!use_computed_lod) {
+        if (use_implicit_lod) {
+          texture_parameters.bias = lod;
+        } else if (!use_computed_lod) {
           texture_parameters.lod = lod;
         }
         if (instr.dimension == xenos::FetchOpDimension::k3DOrStacked) {
@@ -1405,7 +1414,7 @@ void SPIRVShaderTranslator::ProcessTextureFetchInstruction(
                                                 *builder_);
           spv::Id sample_result_unsigned_3d, sample_result_signed_3d;
           {
-            if (use_computed_lod) {
+            if (use_gradients) {
               texture_parameters.gradX = gradients_h;
               texture_parameters.gradY = gradients_v;
             }
@@ -1422,7 +1431,7 @@ void SPIRVShaderTranslator::ProcessTextureFetchInstruction(
           if_data_is_3d.MakeBeginElse();
           spv::Id sample_result_unsigned_stacked, sample_result_signed_stacked;
           {
-            if (use_computed_lod) {
+            if (use_gradients) {
               uint_vector_temp_.clear();
               uint_vector_temp_.push_back(0);
               uint_vector_temp_.push_back(1);
@@ -1667,7 +1676,7 @@ void SPIRVShaderTranslator::ProcessTextureFetchInstruction(
           sample_result_signed =
               if_data_is_3d.CreateMergePhi(sample_result_signed_3d, sample_result_signed_stacked);
         } else {
-          if (use_computed_lod) {
+          if (use_gradients) {
             texture_parameters.gradX = gradients_h;
             texture_parameters.gradY = gradients_v;
           }

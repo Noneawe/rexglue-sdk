@@ -54,9 +54,18 @@ namespace rex::gpu::vulkan {
 
 class VulkanCommandProcessor : public CommandProcessor {
  public:
+#ifdef REXGLUE_ENABLE_PERF_COUNTERS
+  /**
+   * Records a timestamp that starts a new interval of the per pass GPU profile. The key is 0 for
+   * work outside the render passes, or kind << 32 | width << 16 | height for a pass.
+   */
+  void StampPass(u64 key);
+#endif
+
   enum class SingleTransientDescriptorLayout : u8 {
     kStorageBufferCompute,
     kStorageBufferPairCompute,
+    kStorageImageCompute,
     kCount,
   };
 
@@ -593,10 +602,10 @@ class VulkanCommandProcessor : public CommandProcessor {
 
   static constexpr u32 kLinkedTypeDescriptorPoolSetCount = 32768;
   static const VkDescriptorPoolSize kDescriptorPoolSizeUniformBufferDynamic;
-  static const VkDescriptorPoolSize kDescriptorPoolSizeStorageBuffer;
+  static const VkDescriptorPoolSize kDescriptorPoolSizesTransient[2];
   static const VkDescriptorPoolSize kDescriptorPoolSizeTextures[2];
   gpu::vulkan::LinkedTypeDescriptorSetAllocator transient_descriptor_allocator_uniform_buffer_;
-  gpu::vulkan::LinkedTypeDescriptorSetAllocator transient_descriptor_allocator_storage_buffer_;
+  gpu::vulkan::LinkedTypeDescriptorSetAllocator transient_descriptor_allocator_storage_;
   std::deque<UsedSingleTransientDescriptor> single_transient_descriptors_used_;
   std::array<std::vector<VkDescriptorSet>,
              static_cast<size_t>(SingleTransientDescriptorLayout::kCount)>
@@ -743,6 +752,17 @@ class VulkanCommandProcessor : public CommandProcessor {
   VkQueryPool gpu_timestamp_pool_ = VK_NULL_HANDLE;
   GPUTimestampRing gpu_timestamp_ring_;
   GPUTimeCounters gpu_time_counters_;
+  /** Per pass profile, a timestamp per pass boundary, kPassStampsPerSubmission per ring slot. */
+  static constexpr u32 kPassStampsPerSubmission = 4096;
+  VkQueryPool pass_timestamp_pool_ = VK_NULL_HANDLE;
+  std::vector<u64> pass_keys_current_;
+  std::array<std::vector<u64>, GPUTimestampRing::kSlotCount> pass_keys_by_slot_;
+  struct PassProfileEntry {
+    f64 ns = 0.0;
+    u64 count = 0;
+  };
+  std::unordered_map<u64, PassProfileEntry> pass_profile_;
+  u64 pass_profile_next_dump_ticks_ = 0;
 #endif
 
   /** Binding any pipeline with static state invalidates the dynamic state, even unused values. */

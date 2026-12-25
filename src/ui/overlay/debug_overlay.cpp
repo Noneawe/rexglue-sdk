@@ -2,6 +2,7 @@
 #include "ui/overlay/overlay_context.h"
 #include <rex/version.h>
 #include <imgui.h>
+#include <chrono>
 
 #include <rex/ui/style.h>
 #ifdef REXGLUE_ENABLE_PERF_COUNTERS
@@ -28,18 +29,23 @@ DebugOverlayDialog::DebugOverlayDialog(const ModuleOverlayContext& context) : co
 DebugOverlayDialog::~DebugOverlayDialog() {}
 
 bool DebugOverlayDialog::Draw(ImGuiIO& io) {
-  ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_FirstUseEver);
-#ifdef REXGLUE_ENABLE_PERF_COUNTERS
-  ImGui::SetNextWindowSize(ImVec2(280, 280), ImGuiCond_FirstUseEver);
-#else
-  ImGui::SetNextWindowSize(ImVec2(220, 60), ImGuiCond_FirstUseEver);
-#endif
+  // HUD pinned to the top-left corner: uptime + guest FPS, no title bar, never takes input.
+  ImGui::SetNextWindowPos(ImVec2(10, 10));
   ImGui::SetNextWindowBgAlpha(context_.base.ui.GetStyle().metrics.window_alpha.hud);
-  if (ImGui::Begin("Debug##overlay", nullptr, ImGuiWindowFlags_NoCollapse)) {
+  if (ImGui::Begin("Debug##overlay", nullptr,
+                   ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
+                       ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoSavedSettings |
+                       ImGuiWindowFlags_AlwaysAutoResize)) {
+    static const auto start = std::chrono::steady_clock::now();
+    const auto secs = std::chrono::duration_cast<std::chrono::seconds>(
+                          std::chrono::steady_clock::now() - start)
+                          .count();
+    ImGui::Text("%02d:%02d:%02d", static_cast<int>(secs / 3600), static_cast<int>(secs / 60 % 60),
+                static_cast<int>(secs % 60));
     if (FrameStatsProvider& provider = context_.frame_stats) {
       auto stats = provider();
       if (stats.frame_count > 0) {
-        ImGui::Text("Guest: %.1f FPS (%.2f ms)", stats.fps, stats.frame_time_ms);
+        ImGui::Text("%.0f FPS (%.1f ms)", stats.fps, stats.frame_time_ms);
       }
     }
 #ifdef REXGLUE_ENABLE_PERF_COUNTERS

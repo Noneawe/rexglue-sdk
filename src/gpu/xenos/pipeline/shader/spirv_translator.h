@@ -392,6 +392,9 @@ class SPIRVShaderTranslator : public ShaderTranslator {
 
     bool demote_to_helper_invocation;
     bool sample_rate_shading;
+
+    /** Samples with the LOD bias of implicit derivatives rather than with explicit gradients. */
+    bool implicit_texture_lod = false;
   };
 
   SPIRVShaderTranslator(const Features& features, bool native_2x_msaa_with_attachments,

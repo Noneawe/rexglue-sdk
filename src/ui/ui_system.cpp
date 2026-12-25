@@ -360,6 +360,7 @@ void UISystem::State::OpenWindow() {
   if (auto added = overlays->Add(kStandardOverlayEntries); !added) {
     REXUI_WARN("{}", added.error().message);
   }
+  overlays->Show("debug", true);  // uptime/FPS HUD on by default; F3 hides it
   WatchWindowSettings();
   if (input) {
     pointer_guard =

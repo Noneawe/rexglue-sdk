@@ -552,8 +552,10 @@ const VkDescriptorPoolSize VulkanCommandProcessor::kDescriptorPoolSizeUniformBuf
     VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
     SPIRVShaderTranslator::kConstantBufferCount* kLinkedTypeDescriptorPoolSetCount};
 
-const VkDescriptorPoolSize VulkanCommandProcessor::kDescriptorPoolSizeStorageBuffer = {
-    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * kLinkedTypeDescriptorPoolSetCount};
+const VkDescriptorPoolSize VulkanCommandProcessor::kDescriptorPoolSizesTransient[2] = {
+    {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * kLinkedTypeDescriptorPoolSetCount},
+    // Only for texture loads from scaled resolves, a few per frame.
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024}};
 
 // 2x descriptors for texture images because of unsigned and signed bindings.
 const VkDescriptorPoolSize VulkanCommandProcessor::kDescriptorPoolSizeTextures[2] = {
@@ -571,10 +573,10 @@ VulkanCommandProcessor::VulkanCommandProcessor(VulkanXenosGraphicsDriver* graphi
           static_cast<const gpu::vulkan::VulkanProvider*>(graphics_system->GetProvider())
               ->GetVulkanDevice(),
           &kDescriptorPoolSizeUniformBufferDynamic, 1, kLinkedTypeDescriptorPoolSetCount),
-      transient_descriptor_allocator_storage_buffer_(
+      transient_descriptor_allocator_storage_(
           static_cast<const gpu::vulkan::VulkanProvider*>(graphics_system->GetProvider())
               ->GetVulkanDevice(),
-          &kDescriptorPoolSizeStorageBuffer, 1, kLinkedTypeDescriptorPoolSetCount),
+          kDescriptorPoolSizesTransient, 2, kLinkedTypeDescriptorPoolSetCount),
       transient_descriptor_allocator_textures_(
           static_cast<const gpu::vulkan::VulkanProvider*>(graphics_system->GetProvider())
               ->GetVulkanDevice(),
@@ -797,6 +799,16 @@ bool VulkanCommandProcessor::SetupContext() {
                 "Failed to create a Vulkan descriptor set layout for a storage buffer "
                 "bound to the compute shader");
   }
+  descriptor_set_layout_binding_transient.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+  if (dfn.vkCreateDescriptorSetLayout(
+          device, &descriptor_set_layout_create_info, nullptr,
+          &descriptor_set_layouts_single_transient_[static_cast<size_t>(
+              SingleTransientDescriptorLayout::kStorageImageCompute)]) != VK_SUCCESS) {
+    REXGPU_FAIL(false,
+                "Failed to create a Vulkan descriptor set layout for a storage image "
+                "bound to the compute shader");
+  }
+  descriptor_set_layout_binding_transient.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
   VkDescriptorSetLayoutBinding descriptor_set_layout_bindings_transient_pair[2];
   descriptor_set_layout_bindings_transient_pair[0] = descriptor_set_layout_binding_transient;
   descriptor_set_layout_bindings_transient_pair[1] = descriptor_set_layout_binding_transient;
@@ -2953,6 +2965,10 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
   current_render_pass_ = use_dynamic_rendering ? VK_NULL_HANDLE : render_pass;
   current_framebuffer_ = framebuffer;
   current_transfer_dest_view_ = VK_NULL_HANDLE;
+#ifdef REXGLUE_ENABLE_PERF_COUNTERS
+  StampPass((u64{1} << 32) | (u64(framebuffer->host_extent.width & 0xFFFF) << 16) |
+            (framebuffer->host_extent.height & 0xFFFF));
+#endif
 
   if (use_dynamic_rendering) {
     VkRenderingAttachmentInfo color_attachments[xenos::kMaxColorRenderTargets];
@@ -3028,6 +3044,11 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
   current_render_pass_ = use_dynamic_rendering ? VK_NULL_HANDLE : render_pass;
   current_framebuffer_ = framebuffer;
   current_transfer_dest_view_ = transfer_dest_view;
+#ifdef REXGLUE_ENABLE_PERF_COUNTERS
+  StampPass((u64{transfer_dest_is_depth ? 3u : 2u} << 32) |
+            (u64(framebuffer->host_extent.width & 0xFFFF) << 16) |
+            (framebuffer->host_extent.height & 0xFFFF));
+#endif
 
   if (use_dynamic_rendering) {
     VkRenderingAttachmentInfo color_attachment = {};
@@ -3106,6 +3127,9 @@ void VulkanCommandProcessor::EndRenderPass() {
   current_framebuffer_ = nullptr;
   current_transfer_dest_view_ = VK_NULL_HANDLE;
   in_render_pass_ = false;
+#ifdef REXGLUE_ENABLE_PERF_COUNTERS
+  StampPass(1);  // The size tells what the outside follows, 0 is the submission start.
+#endif
 }
 
 VkDescriptorSet VulkanCommandProcessor::AllocateSingleTransientDescriptor(
@@ -3123,12 +3147,15 @@ VkDescriptorSet VulkanCommandProcessor::AllocateSingleTransientDescriptor(
         vulkan_device->GetFunctions();
     [[maybe_unused]] const VkDevice device = vulkan_device->GetDevice();
     VkDescriptorPoolSize descriptor_count;
-    descriptor_count.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    descriptor_count.type =
+        transient_descriptor_layout == SingleTransientDescriptorLayout::kStorageImageCompute
+            ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+            : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     descriptor_count.descriptorCount =
         transient_descriptor_layout == SingleTransientDescriptorLayout::kStorageBufferPairCompute
             ? 2
             : 1;
-    descriptor_set = transient_descriptor_allocator_storage_buffer_.Allocate(
+    descriptor_set = transient_descriptor_allocator_storage_.Allocate(
         GetSingleTransientDescriptorLayout(transient_descriptor_layout), &descriptor_count, 1);
     if (descriptor_set == VK_NULL_HANDLE) {
       return VK_NULL_HANDLE;
@@ -3643,8 +3670,18 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
   texture_cache_->RequestTextures(used_texture_mask);
 
   const VulkanPipelineCache::IPipelineLayoutProvider* pipeline_layout_provider;
+  const auto rb_colorcontrol = regs.Get<xenos::reg::RB_COLORCONTROL>();
+  const bool may_discard_pixels =
+      pixel_shader && (pixel_shader->DoesKillPixels() || pixel_shader->IsDepthWritten() || rb_colorcontrol.alpha_to_mask_enable ||
+                       (rb_colorcontrol.alpha_test_enable &&
+                        rb_colorcontrol.alpha_func != xenos::CompareFunction::kAlways));
+  if (is_rasterization_done && !memexport_writes_possible && !active_occlusion_query_.valid &&
+      render_target_cache_->ClearWithDraw(normalized_depth_control, normalized_color_mask,
+                                          *vertex_shader, pixel_shader, may_discard_pixels)) {
+    return true;
+  }
   if (!render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
-                                    normalized_color_mask, *vertex_shader)) {
+                                    normalized_color_mask, *vertex_shader, may_discard_pixels)) {
     return draw_fail("render_target_update");
   }
 
@@ -3858,6 +3895,11 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
       render_target_cache_->GetLastUpdateRenderPass(),
       render_target_cache_->GetLastUpdateFramebuffer());
 
+#ifdef REXGLUE_ENABLE_PERF_COUNTERS
+  // Per draw GPU time by shader pair: the interval runs until the next stamp.
+  StampPass((u64{8} << 56) | ((vertex_shader->GetUcodeDataHash() & 0xFFFFFFF) << 28) |
+            (pixel_shader ? (pixel_shader->GetUcodeDataHash() & 0xFFFFFFF) : 0));
+#endif
   if (primitive_processing_result.index_buffer_type ==
           PrimitiveProcessor::ProcessedIndexBufferType::kNone ||
       shader_32bit_index_dma) {
@@ -4141,8 +4183,16 @@ bool VulkanCommandProcessor::IssueCopy() {
       GetReadbackResolveMode(GetVulkanSettings().readback_resolve.Get());
   if (readback_mode == ReadbackResolveMode::kDisabled) {
     u32 written_address, written_length;
-    return render_target_cache_->Resolve(physical_memory_, *shared_memory_, *texture_cache_,
-                                         written_address, written_length);
+#ifdef REXGLUE_ENABLE_PERF_COUNTERS
+    EndRenderPass();  // So the resolve interval starts after the pass it follows.
+    StampPass(u64{4} << 32);
+#endif
+    const bool resolved = render_target_cache_->Resolve(
+        physical_memory_, *shared_memory_, *texture_cache_, written_address, written_length);
+#ifdef REXGLUE_ENABLE_PERF_COUNTERS
+    StampPass(2);
+#endif
+    return resolved;
   }
 
   return IssueCopyReadbackResolvePath();
@@ -4585,6 +4635,12 @@ void VulkanCommandProcessor::InitializeGPUTiming() {
     rex::platform::SetRunInfo("gpu_timing", "unavailable");
     return;
   }
+  pool_info.queryCount = GPUTimestampRing::kSlotCount * kPassStampsPerSubmission;
+  if (vulkan_device->GetFunctions().vkCreateQueryPool(vulkan_device->GetDevice(), &pool_info,
+                                                      nullptr, &pass_timestamp_pool_) !=
+      VK_SUCCESS) {
+    pass_timestamp_pool_ = VK_NULL_HANDLE;
+  }
   gpu_timing_ = true;
   gpu_timestamp_ring_.Configure(valid_bits, vulkan_device->GetProperties().timestampPeriod);
   rex::platform::SetRunInfo("gpu_timing", "on");
@@ -4598,6 +4654,28 @@ void VulkanCommandProcessor::ShutdownGPUTiming() {
                                                      gpu_timestamp_pool_, nullptr);
     gpu_timestamp_pool_ = VK_NULL_HANDLE;
   }
+  if (pass_timestamp_pool_ != VK_NULL_HANDLE) {
+    const gpu::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+    vulkan_device->GetFunctions().vkDestroyQueryPool(vulkan_device->GetDevice(),
+                                                     pass_timestamp_pool_, nullptr);
+    pass_timestamp_pool_ = VK_NULL_HANDLE;
+  }
+}
+
+void VulkanCommandProcessor::StampPass(u64 key) {
+  if (!gpu_timing_ || pass_timestamp_pool_ == VK_NULL_HANDLE) {
+    return;
+  }
+  const u32 index = static_cast<u32>(pass_keys_current_.size()) + 1;
+  if (index + 1 >= kPassStampsPerSubmission) {
+    return;
+  }
+  pass_keys_current_.push_back(key);
+  const u32 base =
+      static_cast<u32>(GetCurrentSubmission() % GPUTimestampRing::kSlotCount) *
+      kPassStampsPerSubmission;
+  deferred_command_buffer_.CmdVkWriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                               pass_timestamp_pool_, base + index);
 }
 
 void VulkanCommandProcessor::CollectGPUTimestamps(u64 first_submission, u64 last_submission) {
@@ -4609,6 +4687,27 @@ void VulkanCommandProcessor::CollectGPUTimestamps(u64 first_submission, u64 last
     if (slot == GPUTimestampRing::kNoSlot) {
       continue;
     }
+    {
+      std::vector<u64>& keys = pass_keys_by_slot_[submission % GPUTimestampRing::kSlotCount];
+      const u32 stamp_count = static_cast<u32>(keys.size()) + 2;
+      if (pass_timestamp_pool_ != VK_NULL_HANDLE && stamp_count > 2) {
+        std::vector<u64> stamps(stamp_count);
+        const u32 base = static_cast<u32>(submission % GPUTimestampRing::kSlotCount) *
+                         kPassStampsPerSubmission;
+        if (dfn.vkGetQueryPoolResults(device, pass_timestamp_pool_, base, stamp_count,
+                                      stamps.size() * sizeof(u64), stamps.data(), sizeof(u64),
+                                      VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+          const f64 period = vulkan_device->GetProperties().timestampPeriod;
+          for (u32 i = 0; i + 1 < stamp_count; ++i) {
+            const u64 key = i == 0 ? 0 : keys[i - 1];
+            PassProfileEntry& entry = pass_profile_[key];
+            entry.ns += static_cast<f64>(static_cast<i64>(stamps[i + 1] - stamps[i])) * period;
+            ++entry.count;
+          }
+        }
+      }
+      keys.clear();
+    }
     u64 ticks[2];
     if (dfn.vkGetQueryPoolResults(device, gpu_timestamp_pool_, 2 * slot, 2, sizeof(ticks), ticks,
                                   sizeof(u64), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
@@ -4616,6 +4715,35 @@ void VulkanCommandProcessor::CollectGPUTimestamps(u64 first_submission, u64 last
     } else {
       gpu_timestamp_ring_.Drop(submission);
     }
+  }
+  const u64 now_ticks = Clock::GetHostTickCount();
+  if (pass_profile_next_dump_ticks_ == 0) {
+    pass_profile_next_dump_ticks_ = now_ticks + 5 * Clock::GetHostTickFrequency();
+  } else if (now_ticks >= pass_profile_next_dump_ticks_ && !pass_profile_.empty()) {
+    pass_profile_next_dump_ticks_ = now_ticks + 5 * Clock::GetHostTickFrequency();
+    std::vector<std::pair<u64, PassProfileEntry>> sorted(pass_profile_.begin(),
+                                                         pass_profile_.end());
+    std::sort(sorted.begin(), sorted.end(),
+              [](const auto& a, const auto& b) { return a.second.ns > b.second.ns; });
+    f64 total_ms = 0.0;
+    for (const auto& item : sorted) {
+      total_ms += item.second.ns * 1e-6;
+    }
+    REXGPU_INFO("passprof window total_ms={:.1f}", total_ms);
+    for (size_t i = 0; i < sorted.size() && i < 30; ++i) {
+      const u64 key = sorted[i].first;
+      if ((key >> 56) == 8) {
+        REXGPU_INFO("passprof draw vs={:07X} ps={:07X} ms={:.1f} count={}",
+                    static_cast<u32>((key >> 28) & 0xFFFFFFF), static_cast<u32>(key & 0xFFFFFFF),
+                    sorted[i].second.ns * 1e-6, sorted[i].second.count);
+        continue;
+      }
+      REXGPU_INFO("passprof kind={} size={}x{} ms={:.1f} count={}", static_cast<u32>(key >> 32),
+                  static_cast<u32>((key >> 16) & 0xFFFF), static_cast<u32>(key & 0xFFFF),
+                  sorted[i].second.ns * 1e-6, sorted[i].second.count);
+    }
+    pass_profile_.clear();
+    render_target_cache_->DumpResolveStats();
   }
   if (!gpu_time_counters_.Add(gpu_timestamp_ring_.TakeTotals())) {
     REXGPU_WARN("perf.gpu_timing: most Vulkan timestamp results are implausible, timing stopped");
@@ -4981,6 +5109,9 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
     kept_texture_descriptors_[0].Invalidate();
     kept_texture_descriptors_[1].Invalidate();
 
+    // The shared memory tracks the pages each submission uses, so every buffer is requested again.
+    InvalidateAllVertexBufferResidency();
+
     primitive_processor_->BeginSubmission();
 
     texture_cache_->BeginSubmission(GetCurrentSubmission());
@@ -5128,6 +5259,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       active_occlusion_query_ = {};
     }
 
+    render_target_cache_->FlushPendingClear();
     EndRenderPass();
 
     pipeline_cache_->EndSubmission();
@@ -5209,13 +5341,35 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       dfn.vkCmdWriteTimestamp(command_buffer.buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                               gpu_timestamp_pool_, 2 * timestamp_slot);
     }
+    const u32 pass_base = static_cast<u32>(GetCurrentSubmission() % GPUTimestampRing::kSlotCount) *
+                          kPassStampsPerSubmission;
+    const u32 pass_stamp_count = static_cast<u32>(pass_keys_current_.size()) + 2;
+    const bool pass_profiled =
+        gpu_timing_ && pass_timestamp_pool_ != VK_NULL_HANDLE && pass_stamp_count > 2;
+    if (pass_profiled) {
+      dfn.vkCmdResetQueryPool(command_buffer.buffer, pass_timestamp_pool_, pass_base,
+                              pass_stamp_count);
+      dfn.vkCmdWriteTimestamp(command_buffer.buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                              pass_timestamp_pool_, pass_base);
+    }
 #endif
+    shared_memory_->RecordEarlyUploads(command_buffer.buffer);
     deferred_command_buffer_.Execute(command_buffer.buffer);
 #ifdef REXGLUE_ENABLE_PERF_COUNTERS
     if (timestamp_slot != GPUTimestampRing::kNoSlot) {
       dfn.vkCmdWriteTimestamp(command_buffer.buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                               gpu_timestamp_pool_, 2 * timestamp_slot + 1);
     }
+    if (pass_profiled) {
+      dfn.vkCmdWriteTimestamp(command_buffer.buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                              pass_timestamp_pool_, pass_base + pass_stamp_count - 1);
+      pass_keys_by_slot_[GetCurrentSubmission() % GPUTimestampRing::kSlotCount] =
+          std::move(pass_keys_current_);
+    }
+    if (!pass_profiled) {
+      pass_keys_by_slot_[GetCurrentSubmission() % GPUTimestampRing::kSlotCount].clear();
+    }
+    pass_keys_current_.clear();
 #endif
     if (dfn.vkEndCommandBuffer(command_buffer.buffer) != VK_SUCCESS) {
       REXGPU_FAIL(false, "Failed to end a Vulkan command buffer");
@@ -5331,7 +5485,7 @@ void VulkanCommandProcessor::ClearTransientDescriptorPools() {
     transient_descriptors_free.clear();
   }
   single_transient_descriptors_used_.clear();
-  transient_descriptor_allocator_storage_buffer_.Reset();
+  transient_descriptor_allocator_storage_.Reset();
   transient_descriptor_allocator_uniform_buffer_.Reset();
 }
 

@@ -104,7 +104,25 @@ class XenosSettings : public SettingOwner {
   REX_SETTING(bool, snorm16_render_target_full_range, true,
               "Use full range for SNORM16 render targets");
   REX_SETTING(bool, direct_host_resolve, true,
-              "Resolve from host render targets to shared memory when possible");
+              "Resolve from host render targets, and load scaled resolves to textures, without "
+              "intermediate buffers when possible");
+  REX_SETTING(bool, resolve_to_texture, true,
+              "Fill the texture sampling a scaled resolve while resolving, instead of loading it "
+              "from memory later");
+  REX_SETTING(bool, early_memory_uploads, true,
+              "Upload memory changed by the CPU before the draws of a submission on Vulkan if none "
+              "of them used it yet, instead of interrupting the render pass");
+  REX_SETTING(bool, skip_overwritten_transfers, true,
+              "Skip EDRAM ownership transfers of areas the draw overwrites completely, such as "
+              "clears drawn as rectangles");
+  REX_SETTING(std::string, coarse_pixel_shaders, "",
+              "Pixel shaders to run once per 2x1, 1x2 or 2x2 host pixels on Vulkan, as a list such "
+              "as 955AE0DFF83575B8:2x1,CF4B56C9C691A764:2x2 of microcode hashes. Edges stay sharp",
+              kRequiresRestart);
+  REX_SETTING(bool, implicit_texture_lod, true,
+              "Sample textures with a LOD bias instead of explicit gradients in pixel shaders on "
+              "Vulkan, which is faster on Intel GPUs",
+              kRequiresRestart);
   REX_SETTING(bool, texture_3d_to_2d, true, "Sample 3D textures as 2D textures");
 
  protected:

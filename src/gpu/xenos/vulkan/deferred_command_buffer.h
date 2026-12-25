@@ -262,6 +262,14 @@ class DeferredCommandBuffer {
     args.query = query;
   }
 
+  void CmdVkWriteTimestamp(VkPipelineStageFlagBits stage, VkQueryPool query_pool, u32 query) {
+    auto& args = *reinterpret_cast<ArgsVkWriteTimestamp*>(
+        WriteCommand(Command::kVkWriteTimestamp, sizeof(ArgsVkWriteTimestamp)));
+    args.stage = stage;
+    args.query_pool = query_pool;
+    args.query = query;
+  }
+
   void CmdVkEndRenderPass() { WriteCommand(Command::kVkEndRenderPass, 0); }
 
   // Requires VK_KHR_dynamic_rendering or Vulkan 1.3.
@@ -376,6 +384,7 @@ class DeferredCommandBuffer {
     kVkPipelineBarrier,
     kVkPushConstants,
     kVkResetQueryPool,
+    kVkWriteTimestamp,
     kVkSetBlendConstants,
     kVkSetDepthBias,
     kVkSetScissor,
@@ -512,6 +521,12 @@ class DeferredCommandBuffer {
   };
 
   struct ArgsVkEndQuery {
+    VkQueryPool query_pool;
+    u32 query;
+  };
+
+  struct ArgsVkWriteTimestamp {
+    VkPipelineStageFlagBits stage;
     VkQueryPool query_pool;
     u32 query;
   };

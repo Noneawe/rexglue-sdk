@@ -62,6 +62,7 @@ add_executable(
   gpu/vulkan_sampler_memo_test.cpp
   gpu/vulkan_binding_benchmark_test.cpp
   gpu/pipeline_storage_test.cpp
+  gpu/coarse_shading_test.cpp
   gpu/render_target_cache_test.cpp
   gpu/register_run_test.cpp
   kernel/be_ptr_test.cpp

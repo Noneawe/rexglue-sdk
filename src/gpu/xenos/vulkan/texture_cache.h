@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "gpu/xenos/draw_state.h"
 #include "gpu/xenos/pipeline/texture/cache.h"
 #include "gpu/xenos/vulkan/shader.h"
 #include "gpu/xenos/vulkan/shared_memory.h"
@@ -134,6 +135,26 @@ class VulkanTextureCache final : public TextureCache {
                                  u32* height_unscaled_out = nullptr,
                                  bool* swap_source_needs_rb_swap_out = nullptr);
 
+  /**
+   * Makes the texture last loaded from a resolve destination writable, for the resolve to fill it,
+   * or a part of it if it is up to date, along with the memory. CompleteResolveTexture must follow
+   * MarkRangeAsResolved then.
+   *
+   * @param width Width of the resolved area in guest pixels.
+   * @param height Height of the resolved area in guest pixels.
+   * @param descriptor_set_out Receives a kStorageImageCompute set with an R32_UINT view.
+   * @param size_out Receives the texture size in host pixels.
+   * @param offset_y_out Receives the first row of the texture to write in host pixels.
+   * @param format_out Receives the endianness, and the depth format of TextureTexel shifted by 2.
+   * @return False if there is no such texture or the resolve does not cover it.
+   */
+  bool PrepareResolveTexture(u32 base_address,
+                             const draw_state::ResolveCopyDestCoordinates& coordinates, u32 width,
+                             u32 height, VkDescriptorSet& descriptor_set_out, u32 (&size_out)[2],
+                             u32& offset_y_out, u32& format_out);
+  /** Marks the texture of PrepareResolveTexture as loaded. */
+  void CompleteResolveTexture();
+
   bool GetScaledResolveRange(u32 start_unscaled, u32 length_unscaled,
                              u32 length_scaled_alignment_log2, u64& start_scaled_out,
                              u64& length_scaled_out) const;
@@ -196,6 +217,7 @@ class VulkanTextureCache final : public TextureCache {
     enum class Usage : u8 {
       kUndefined,
       kTransferDestination,
+      kComputeWrite,
       kGuestShaderSampled,
       kSwapSampled,
     };
@@ -227,6 +249,8 @@ class VulkanTextureCache final : public TextureCache {
 
     VkImageView GetView(bool is_signed, u32 host_swizzle, bool is_array = true);
     VkImageView GetOrCreate3DAs2DImageView(bool is_signed, u32 host_swizzle);
+    /** Returns the R32_UINT storage view for direct loading, or VK_NULL_HANDLE if failed. */
+    VkImageView GetOrCreateStorageView();
 
    private:
     union ViewKey {
@@ -279,6 +303,7 @@ class VulkanTextureCache final : public TextureCache {
     std::unique_ptr<VulkanTexture> texture_3d_as_2d_;
     VkImageView image_view_3d_as_2d_unsigned_ = VK_NULL_HANDLE;
     VkImageView image_view_3d_as_2d_signed_ = VK_NULL_HANDLE;
+    VkImageView storage_view_ = VK_NULL_HANDLE;
   };
 
   struct VulkanTextureBinding {
@@ -328,6 +353,24 @@ class VulkanTextureCache final : public TextureCache {
 
   const HostFormatPair& GetHostFormatPair(TextureKey key) const;
 
+  struct DirectLoadConstants {
+    u32 size[2]; /**< In host pixels. */
+    u32 guest_pitch_div_32;
+    u32 endianness;
+    u32 depth_format; /**< 0 for color, 1 for unorm24, 2 for float24. */
+  };
+  bool InitializeDirectLoad();
+  u32 GetDirectLoadDepthFormat(TextureKey key) const;
+  void UseTextureForComputeWrite(VulkanTexture& texture);
+  /** Whether the texture image is created writable by LoadScaledResolveDirectly. */
+  bool IsDirectLoadSupported(TextureKey key) const;
+  /**
+   * Untiles a scaled resolve straight to the image, without a scratch buffer.
+   *
+   * @return False if nothing was done and the texture must be loaded through a buffer.
+   */
+  bool LoadScaledResolveDirectly(VulkanTexture& texture);
+
   void GetTextureUsageMasks(VulkanTexture::Usage usage, VkPipelineStageFlags& stage_mask,
                             VkAccessFlags& access_mask, VkImageLayout& layout) const;
   bool AllocateScaledResolveBuffer(u64 start_scaled, u64 length_scaled);
@@ -355,6 +398,13 @@ class VulkanTextureCache final : public TextureCache {
   VkPipelineLayout load_pipeline_layout_ = VK_NULL_HANDLE;
   std::array<VkPipeline, kLoadShaderCount> load_pipelines_{};
   std::array<VkPipeline, kLoadShaderCount> load_pipelines_scaled_{};
+  VkPipelineLayout direct_load_pipeline_layout_ = VK_NULL_HANDLE;
+  /** VK_NULL_HANDLE if direct loading is off or not supported. */
+  VkPipeline direct_load_pipeline_ = VK_NULL_HANDLE;
+  /** Key of the last texture loaded by LoadScaledResolveDirectly for each base page. */
+  std::unordered_map<u32, TextureKey> direct_loaded_keys_;
+  /** Texture between PrepareResolveTexture and CompleteResolveTexture. */
+  VulkanTexture* resolve_texture_ = nullptr;
 
   std::array<VkDeviceMemory, 2> null_images_memory_{};
   VkImage null_image_2d_array_cube_ = VK_NULL_HANDLE;

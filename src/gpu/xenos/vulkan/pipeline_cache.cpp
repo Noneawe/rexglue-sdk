@@ -40,6 +40,7 @@
 #include <rex/platform/sync.h>
 #include <rex/memory.h>
 #include "gpu/xenos/draw_state.h"
+#include "gpu/xenos/pipeline/coarse_shading.h"
 #include "gpu/xenos/pipeline_priority.h"
 #include "gpu/xenos/pipeline_storage.h"
 #include "gpu/xenos/pipeline/shader/spirv_builder.h"
@@ -83,8 +84,11 @@ VulkanPipelineCache::~VulkanPipelineCache() {
 }
 
 std::unique_ptr<SPIRVShaderTranslator> VulkanPipelineCache::CreateShaderTranslator() const {
+  SPIRVShaderTranslator::Features features(command_processor_.GetVulkanDevice());
+  features.implicit_texture_lod =
+      command_processor_.GetXenosSettings().implicit_texture_lod.Get();
   return std::make_unique<SPIRVShaderTranslator>(
-      SPIRVShaderTranslator::Features(command_processor_.GetVulkanDevice()),
+      features,
       render_target_cache_.IsMSAA2xAttachmentsSupported(),
       render_target_cache_.IsMSAA2xNoAttachmentsSupported(),
       render_target_cache_.GetPath() == RenderTargetCache::Path::kPixelShaderInterlock,
@@ -3059,6 +3063,25 @@ bool VulkanPipelineCache::CreatePipeline(const PipelineCreationArguments& creati
 
   const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
   const VkDevice device = vulkan_device->GetDevice();
+
+  VkPipelineFragmentShadingRateStateCreateInfoKHR shading_rate_state = {};
+  if (creation_arguments.pixel_shader && !edram_fragment_shader_interlock &&
+      vulkan_device->GetProperties().pipelineFragmentShadingRate) {
+    // The driver falls back to 1x1 for depth writing and sample rate shading.
+    const CoarseShadingRate rate = FindCoarseShadingRate(
+        command_processor_.GetXenosSettings().coarse_pixel_shaders.Get(),
+        creation_arguments.pixel_shader->GetShader().GetUcodeDataHash());
+    if (rate.width * rate.height > 1) {
+      shading_rate_state.sType =
+          VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR;
+      shading_rate_state.pNext = pipeline_create_info.pNext;
+      shading_rate_state.fragmentSize = {rate.width, rate.height};
+      shading_rate_state.combinerOps[0] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
+      shading_rate_state.combinerOps[1] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
+      pipeline_create_info.pNext = &shading_rate_state;
+    }
+  }
+
   VkPipeline pipeline;
   VkResult create_result = dfn.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1,
                                                          &pipeline_create_info, nullptr, &pipeline);

@@ -76,6 +76,8 @@ class TestSharedMemory final : public rex::gpu::SharedMemory {
   }
 
   rex::u32 PageSizeLog2() const { return GetPageSizeLog2(); }
+  using SharedMemory::IsAnyPageUsed;
+  using SharedMemory::ResetUsedPages;
 
   rex::u32 uploads = 0;
   rex::u64 pages = 0;

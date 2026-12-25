@@ -35,6 +35,11 @@ class VulkanSharedMemory : public SharedMemory {
 
   void CompletedSubmissionUpdated();
   void EndSubmission();
+  /**
+   * Records the uploads of pages the submission did not use before, which run ahead of all its
+   * other commands, and starts tracking page use for the next submission.
+   */
+  void RecordEarlyUploads(VkCommandBuffer command_buffer);
 
   enum class Usage : u8 {
     /** Index buffer, vfetch, compute read, transfer source. */
@@ -75,6 +80,8 @@ class VulkanSharedMemory : public SharedMemory {
 
   std::unique_ptr<gpu::vulkan::VulkanUploadBufferPool> upload_buffer_pool_;
   std::vector<VkBufferCopy> upload_regions_;
+  /** Source buffers and regions for RecordEarlyUploads. */
+  std::vector<std::pair<VkBuffer, VkBufferCopy>> early_uploads_;
 };
 
 }  // namespace rex::gpu::vulkan

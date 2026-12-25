@@ -189,6 +189,43 @@ REX_TEST_CASE_METHOD(Fixture, "write listener invalidates shared memory", "[gpu]
   CHECK(shared.uploads == 2);
 }
 
+REX_TEST_CASE_METHOD(Fixture, "shared memory tracks the pages used since the reset",
+                     "[gpu][xenos]") {
+  auto& memory = rex::test::GetTestMemory();
+  FakeTitleContext title(memory);
+  TestSharedMemory shared(title);
+  const rex::u32 page_log2 = shared.PageSizeLog2();
+  const auto address = [&](rex::u32 page) { return page << page_log2; };
+
+  // Before the first reset, any page may have been used.
+  CHECK(shared.IsAnyPageUsed(1000, 1));
+
+  shared.ResetUsedPages();
+  CHECK_FALSE(shared.IsAnyPageUsed(0, 1000));
+
+  // From the last page of one 64-page block to the first page of the block after the next one.
+  REQUIRE(shared.RequestRange(address(63), address(66)));
+  CHECK_FALSE(shared.IsAnyPageUsed(62, 1));
+  CHECK(shared.IsAnyPageUsed(63, 1));
+  CHECK(shared.IsAnyPageUsed(100, 1));
+  CHECK(shared.IsAnyPageUsed(128, 1));
+  CHECK_FALSE(shared.IsAnyPageUsed(129, 1));
+  CHECK(shared.IsAnyPageUsed(60, 4));
+
+  // Requests of valid pages and GPU writes count too.
+  shared.ResetUsedPages();
+  const std::pair<rex::u32, rex::u32> ranges[] = {{address(63), 4}, {address(70) + 4, 4}, {0, 0}};
+  REQUIRE(shared.RequestRanges(ranges, 3));
+  CHECK(shared.uploads == 1);
+  CHECK(shared.IsAnyPageUsed(63, 1));
+  CHECK(shared.IsAnyPageUsed(70, 1));
+  CHECK_FALSE(shared.IsAnyPageUsed(64, 6));
+  CHECK_FALSE(shared.IsAnyPageUsed(0, 63));
+  shared.RangeWrittenByGPU(address(200), 1);
+  CHECK(shared.IsAnyPageUsed(200, 1));
+  CHECK_FALSE(shared.IsAnyPageUsed(201, 1));
+}
+
 REX_TEST_CASE_METHOD(Fixture, "a watch removed under the lock does not fire", "[gpu][xenos]") {
   auto& memory = rex::test::GetTestMemory();
   FakeTitleContext title(memory);

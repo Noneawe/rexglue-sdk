@@ -131,11 +131,14 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
    * @param normalized_depth_control Depth control with the register normalization applied.
    * @param normalized_color_mask Color write mask, 4 bits per render target.
    * @param vertex_shader Vertex shader of the draw, used to estimate the extent.
+   * @param may_discard_pixels False if the pixel shader and the alpha tests keep every pixel and
+   *     its depth, so that transfers the draw overwrites can be skipped.
    * @return False when a required render target could not be created or the surface is unsupported.
    */
   virtual bool Update(bool is_rasterization_done,
                       xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
-                      u32 normalized_color_mask, const Shader& vertex_shader);
+                      u32 normalized_color_mask, const Shader& vertex_shader,
+                      bool may_discard_pixels = true);
 
   /**
    * Returns a mask where bit 0 is set when a depth render target is bound on the host and bits 1
@@ -227,27 +230,7 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
     }
   };
 
-  class RenderTarget : public rex::NonCopyable {
-   public:
-    virtual ~RenderTarget() = default;
-    RenderTargetKey GetKey() const { return key_; }
-    /** Changes the key when the cache reuses the render target for another one. */
-    void SetKey(RenderTargetKey key) { key_ = key; }
-    /** Bytes of host memory the render target takes, 0 when unknown. */
-    u64 GetHostMemoryUsage() const { return host_memory_usage_; }
-    void SetHostMemoryUsage(u64 host_memory_usage) { host_memory_usage_ = host_memory_usage; }
-    /** Frame of the last lookup for a draw or a resolve clear, from GetRenderTargetUseFrame. */
-    u64 GetLastUseFrame() const { return last_use_frame_; }
-    void SetLastUseFrame(u64 frame) { last_use_frame_ = frame; }
-
-   protected:
-    RenderTarget(RenderTargetKey key) : key_(key) {}
-
-   private:
-    RenderTargetKey key_;
-    u64 host_memory_usage_ = 0;
-    u64 last_use_frame_ = 0;
-  };
+  class RenderTarget;
 
   /**
    * Range of EDRAM 80x16 sample tiles whose ownership moves between host render targets.
@@ -304,6 +287,45 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
    private:
     static u32 AddRectangle(const Rectangle& rectangle, Rectangle* rectangles_out,
                             const Rectangle* cutout = nullptr);
+  };
+
+  class RenderTarget : public rex::NonCopyable {
+   public:
+    virtual ~RenderTarget() = default;
+    RenderTargetKey GetKey() const { return key_; }
+    /** Changes the key when the cache reuses the render target for another one. */
+    void SetKey(RenderTargetKey key) {
+      key_ = key;
+      depth_zero_rectangle_ = {};
+      last_draw_ = 0;
+    }
+    /** Area with depth 0 and one stencil value since a clear, empty when not known. */
+    const Transfer::Rectangle& GetDepthZeroRectangle() const { return depth_zero_rectangle_; }
+    u32 GetDepthZeroStencil() const { return depth_zero_stencil_; }
+    void SetDepthZeroRectangle(const Transfer::Rectangle& rectangle, u32 stencil) {
+      depth_zero_rectangle_ = rectangle;
+      depth_zero_stencil_ = stencil;
+    }
+    /** Bytes of host memory the render target takes, 0 when unknown. */
+    u64 GetHostMemoryUsage() const { return host_memory_usage_; }
+    void SetHostMemoryUsage(u64 host_memory_usage) { host_memory_usage_ = host_memory_usage; }
+    /** Frame of the last lookup for a draw or a resolve clear, from GetRenderTargetUseFrame. */
+    u64 GetLastUseFrame() const { return last_use_frame_; }
+    void SetLastUseFrame(u64 frame) { last_use_frame_ = frame; }
+    /** Ordinal of the last draw that was not a clear, 0 if none. */
+    u64 GetLastDraw() const { return last_draw_; }
+    void SetLastDraw(u64 draw) { last_draw_ = draw; }
+
+   protected:
+    RenderTarget(RenderTargetKey key) : key_(key) {}
+
+   private:
+    RenderTargetKey key_;
+    u64 host_memory_usage_ = 0;
+    u64 last_use_frame_ = 0;
+    u64 last_draw_ = 0;
+    Transfer::Rectangle depth_zero_rectangle_ = {};
+    u32 depth_zero_stencil_ = 0;
   };
 
   union HostDepthStoreRectangleConstant {
@@ -413,6 +435,49 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
         : rectangle_index(rectangle_index), dispatch(dispatch) {}
   };
 
+  /** A clear drawn as a rectangle, see GetDrawClear. Index 0 is depth and stencil, 1 is color. */
+  struct DrawClear {
+    /** Empty if not cleared. */
+    RenderTargetKey keys[2];
+    /** Packed like the resolve clear values. */
+    u64 values[2] = {};
+    /** Whether the depth is cleared to 0 too, not only the stencil. */
+    bool clear_depth = false;
+    /** In pixels of the render targets, not of the draw. */
+    Transfer::Rectangle rectangle = {};
+    u32 start_tiles_base_relative = 0;
+    u32 lengths_tiles[2] = {};
+
+    /** Set by StartDrawClear. */
+    RenderTarget* render_targets[2] = {};
+    std::vector<Transfer> transfers[2];
+
+    bool IsEmpty() const { return keys[0].IsEmpty() && keys[1].IsEmpty(); }
+  };
+  /**
+   * Checks whether the draw only clears an area to constant values. Direct3D clears single sampled
+   * surfaces with 4x MSAA rectangles, so the clear is moved to the sample count the surface is
+   * drawn with. That avoids copying the whole surface there and back.
+   *
+   * @param pending An earlier clear not done yet, or an empty one.
+   * @return False if the draw must go through Update.
+   */
+  bool GetDrawClear(xenos::reg::RB_DEPTHCONTROL normalized_depth_control, u32 normalized_color_mask,
+                    const Shader& vertex_shader, const Shader* pixel_shader,
+                    bool may_discard_pixels, const DrawClear& pending, DrawClear& clear_out);
+  /**
+   * Makes the render targets of a clear the owners of its area. The transfers are needed before
+   * clearing.
+   *
+   * @return False if creating a render target failed.
+   */
+  bool StartDrawClear(DrawClear& clear);
+  /**
+   * Adds a clear to a started one if they are the same but for the area, and both areas are one
+   * rectangle. Direct3D clears partially used EDRAM tiles separately.
+   */
+  bool MergeDrawClear(DrawClear& pending, const DrawClear& clear);
+
   virtual u32 GetMaxRenderTargetWidth() const = 0;
   virtual u32 GetMaxRenderTargetHeight() const = 0;
 
@@ -457,6 +522,12 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
     REX_ASSERT(GetPath() == Path::kHostRenderTargets);
     return last_update_transfers_;
   }
+  /** Areas the draw overwrites, which transfers may leave out. Empty ones for none. */
+  const Transfer::Rectangle* GetLastUpdateTransferCutouts() const {
+    return last_update_transfer_cutouts_;
+  }
+  /** Returns whether a transfer only copies depth 0 and the stencil of GetDepthZeroStencil. */
+  static bool IsDepthZeroTransfer(const Transfer& transfer, RenderTargetKey dest);
 
   HostDepthStoreRenderTargetConstant GetHostDepthStoreRenderTargetConstant(
       u32 pitch_tiles, bool msaa_2x_supported) const {
@@ -637,6 +708,7 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
       render_targets_;
   /** Sum of the host memory usage of render_targets_. */
   u64 render_targets_host_memory_usage_ = 0;
+  u64 draw_count_ = 0;
   /** EDRAM owner keys gathered by ReuseRenderTarget, kept to reuse the allocation. */
   std::vector<RenderTargetKey> reuse_owners_;
 
@@ -662,6 +734,7 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
   bool are_accumulated_render_targets_valid_ = false;
   /** Transfer sources for each render target after an update, grouped by source. */
   std::vector<Transfer> last_update_transfers_[1 + xenos::kMaxColorRenderTargets];
+  Transfer::Rectangle last_update_transfer_cutouts_[1 + xenos::kMaxColorRenderTargets] = {};
 };
 
 }  // namespace rex::gpu
